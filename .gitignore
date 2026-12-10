@@ -21,7 +21,9 @@ node_modules/
 *.tsbuildinfo
 next-env.d.ts
 
-# Container / editor / OS artifacts
+# Container / editor / OS / auto-generated CLI artifacts
 .aistudio/
 .DS_Store
 *.log
+/AGENTS.md
+
