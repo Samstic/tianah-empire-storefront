@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+/.pnp
+.pnp.*
+
+# Next.js build output
+/.next/
+/out/
+/build/
+
+# Testing
+/coverage/
+
+# Environment variables (never commit real secrets)
+.env
+.env*.local
+!.env.example
+
+# Vercel & TypeScript caches
+.vercel
+*.tsbuildinfo
+next-env.d.ts
+
+# Container / editor / OS artifacts
+.aistudio/
+.DS_Store
+*.log
