@@ -27,7 +27,7 @@
      REVOKE ALL ON FUNCTION public.bootstrap_initial_admin() FROM PUBLIC, anon, authenticated;
      GRANT EXECUTE ON FUNCTION public.bootstrap_initial_admin() TO service_role;
      ```
-   - **Deployment & Transactional Safety**: Browser clients using `NEXT_PUBLIC_SUPABASE_ANON_KEY` (even with an `authenticated` session) cannot invoke the function via PostgREST. Server execution uses `SUPABASE_SERVICE_ROLE_KEY` inside an `import "server-only";` module. Inside a single transaction with an advisory lock, the function requires `lower(email) = 'seyontovisode2@gmail.com'`, `email_confirmed_at IS NOT NULL`, and `NOT EXISTS (SELECT 1 FROM public.profiles WHERE role = 'admin')`, updates `role = 'admin'`, writes `admin.bootstrapped` to `admin_audit_logs`, and self-locks permanently—failing cleanly without privilege changes on unauthorized or repeat calls.
+   - **Deployment & Transactional Safety**: Browser clients using `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (even with an `authenticated` session) cannot invoke the function via PostgREST. Server execution uses `SUPABASE_SECRET_KEY` inside an `import "server-only";` module. Inside a single transaction with an advisory lock, the function requires `lower(email) = 'seyontovisode2@gmail.com'`, `email_confirmed_at IS NOT NULL`, and `NOT EXISTS (SELECT 1 FROM public.profiles WHERE role = 'admin')`, updates `role = 'admin'`, writes `admin.bootstrapped` to `admin_audit_logs`, and self-locks permanently—failing cleanly without privilege changes on unauthorized or repeat calls.
    - Future admin promotions must use `public.grant_admin_role(target_profile_id, reason)` (`public.is_admin()`).
 5. **Server-Side Admin Gate**: `(admin)/admin/layout.tsx` and `/api/admin/*` call `supabase.auth.getUser()` and re-query `profiles.role === 'admin'` on every request.
 
@@ -128,10 +128,10 @@ All four private buckets (`custom-references`, `payment-proofs`, `return-evidenc
 | Variable | Exposure | Required | Purpose |
 | :--- | :--- | :--- | :--- |
 | `NEXT_PUBLIC_SUPABASE_URL` | **Public** | Yes | Independently owned Supabase project URL |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **Public** | Yes | Supabase public `anon` key subject to PostgreSQL RLS |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | **Public** | Yes | Supabase public publishable key subject to PostgreSQL RLS |
 | `NEXT_PUBLIC_WHATSAPP_BUSINESS_NUMBER` | **Public** | Yes | Digits-only E.164 WhatsApp Business number for `wa.me` links |
 | `NEXT_PUBLIC_APP_URL` | **Public** | Yes | Canonical HTTPS Vercel URL for PKCE auth callbacks & portal links |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Server-Only** (`import "server-only"`) | Yes | Elevated Supabase server client; never in `NEXT_PUBLIC_*`, client bundles, or Git |
+| `SUPABASE_SECRET_KEY` | **Server-Only** (`import "server-only"`) | Yes | Privileged Supabase server secret key (`service_role`); never in `NEXT_PUBLIC_*`, client bundles, or Git |
 | `CRON_SECRET` | **Server-Only** | Yes (Vercel) | Bearer secret protecting `/api/internal/cron/release-reservations` |
 | `GUEST_SESSION_SECRET` | **Server-Only** | Yes | 256-bit HMAC-SHA256 secret signing `HttpOnly` guest cookies |
 | `WHATSAPP_CLOUD_API_TOKEN` *(Future)* | **Server-Only** | Optional / Deferred | Automated WhatsApp Cloud API notifications & OTPs once provider selected |

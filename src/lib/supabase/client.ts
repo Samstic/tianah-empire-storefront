@@ -11,7 +11,7 @@ export function createSupabaseBrowserClient(): SupabaseClient {
     return browserClient;
   }
 
-  const { url, anonKey } = getSupabasePublicEnv();
-  browserClient = createBrowserClient(url, anonKey);
+  const { url, publishableKey } = getSupabasePublicEnv();
+  browserClient = createBrowserClient(url, publishableKey);
   return browserClient;
 }

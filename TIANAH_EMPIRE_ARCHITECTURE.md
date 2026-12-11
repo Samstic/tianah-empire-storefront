@@ -169,10 +169,10 @@ tianah-empire-storefront/
 │   │   └── admin/
 │   ├── lib/
 │   │   ├── supabase/
-│   │   │   ├── client.ts                  # Anon key browser client
+│   │   │   ├── client.ts                  # Publishable key browser client
 │   │   │   ├── server.ts                  # SSR cookie client
 │   │   │   ├── middleware.ts
-│   │   │   └── admin.ts                   # `import "server-only"` service-role client
+│   │   │   └── admin.ts                   # `import "server-only"` privileged secret-key client
 │   │   ├── domain/                        # Pure TS state machines, NGN math, WhatsApp safe builder
 │   │   │   ├── inventory.ts
 │   │   │   ├── orders.ts
@@ -568,8 +568,8 @@ Saved measurement profiles for registered customers (**inches only**).
     REVOKE ALL ON FUNCTION public.bootstrap_initial_admin() FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.bootstrap_initial_admin() TO service_role;
     ```
-  - **Deployment Safety on Vercel + Supabase**: `SUPABASE_SERVICE_ROLE_KEY` exists exclusively in server-only runtime configuration (`src/lib/supabase/admin.ts` beginning with `import "server-only";`). No browser client can invoke `bootstrap_initial_admin()`. Inside the transaction, the function acquires an advisory lock, confirms `lower(email) = 'seyontovisode2@gmail.com'` AND `email_confirmed_at IS NOT NULL` AND `COUNT(*) FROM public.profiles WHERE role = 'admin' = 0`, updates `role = 'admin'`, writes `admin.bootstrapped` to `admin_audit_logs`, and self-locks permanently—failing cleanly without privilege changes on unauthorized or repeat attempts. Subsequent admin promotions require `public.grant_admin_role(...)`.
-- **Service Role & Secret Isolation**: `SUPABASE_SERVICE_ROLE_KEY`, `CRON_SECRET`, and `GUEST_SESSION_SECRET` live exclusively in server-only environment variables (`import "server-only"`), never `NEXT_PUBLIC_*`, never client bundles, never logs.
+  - **Deployment Safety on Vercel + Supabase**: `SUPABASE_SECRET_KEY` exists exclusively in server-only runtime configuration (`src/lib/supabase/admin.ts` beginning with `import "server-only";`). No browser client can invoke `bootstrap_initial_admin()`. Inside the transaction, the function acquires an advisory lock, confirms `lower(email) = 'seyontovisode2@gmail.com'` AND `email_confirmed_at IS NOT NULL` AND `COUNT(*) FROM public.profiles WHERE role = 'admin' = 0`, updates `role = 'admin'`, writes `admin.bootstrapped` to `admin_audit_logs`, and self-locks permanently—failing cleanly without privilege changes on unauthorized or repeat attempts. Subsequent admin promotions require `public.grant_admin_role(...)`.
+- **Secret Key & Credential Isolation**: `SUPABASE_SECRET_KEY`, `CRON_SECRET`, and `GUEST_SESSION_SECRET` live exclusively in server-only environment variables (`import "server-only"`), never `NEXT_PUBLIC_*`, never client bundles, never logs.
 - **Payments & Decisions**: Customer claims (`claimed` / `proof_submitted`) never verify payments; only `public.is_admin()` can verify payments or decide returns/complaints.
 - **Contact Data Privacy**: Customer WhatsApp numbers and email addresses on `orders` and `profiles` are protected by owner/admin RLS (`customer_id = auth.uid() OR is_admin()`, or verified guest session) and never placed in `wa.me` query strings.
 
@@ -628,10 +628,10 @@ Never invent real secrets or place private keys in `NEXT_PUBLIC_*`.
 | Variable Name | Exposure | Required | Purpose | Security & Rotation Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `NEXT_PUBLIC_SUPABASE_URL` | **Public** (Browser + Server) | Yes | Independently owned Supabase project URL | Public endpoint identifier; RLS enforces data isolation |
-| `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **Public** (Browser + Server) | Yes | Supabase public `anon` key for SSR/client auth | Subject to strict PostgreSQL RLS |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | **Public** (Browser + Server) | Yes | Supabase public publishable key (`sb_publishable_*`) for SSR/client auth | Subject to strict PostgreSQL RLS |
 | `NEXT_PUBLIC_WHATSAPP_BUSINESS_NUMBER` | **Public** (Browser + Server) | Yes | Digits-only E.164 WhatsApp Business number | Used by `wa.me` deep-link builder |
 | `NEXT_PUBLIC_APP_URL` | **Public** (Browser + Server) | Yes | Canonical HTTPS Vercel URL | Used for Auth PKCE callbacks and portal links |
-| `SUPABASE_SERVICE_ROLE_KEY` | **Server-Only** (`import "server-only"`) | Yes | Privileged Supabase admin client bypassing RLS | Never expose to client/Git/logs; rotate immediately if leaked |
+| `SUPABASE_SECRET_KEY` | **Server-Only** (`import "server-only"`) | Yes | Privileged Supabase server secret key (`sb_secret_*`) resolving to `service_role` | Never expose to client/Git/logs; rotate immediately if leaked |
 | `CRON_SECRET` | **Server-Only** | Yes (Vercel) | Bearer token authorizing `/api/internal/cron/release-reservations` | High-entropy CSPRNG string; rotate periodically in Vercel |
 | `GUEST_SESSION_SECRET` | **Server-Only** | Yes | 256-bit HMAC-SHA256 key signing `HttpOnly` guest cookies | Rotate periodically (invalidates active cookies safely; DB tokens remain valid) |
 | `WHATSAPP_CLOUD_API_TOKEN` *(Future)* | **Server-Only** | Optional / Deferred | Planned automated WhatsApp OTP & notifications | Unselected provider dependency; omit until vendor chosen |

@@ -110,10 +110,10 @@ tianah-empire-storefront/
 │   │   └── admin/                         # NegotiationQueue, AgreementVersionComposer, PaymentVerifier, ReturnDecisionPanel, PostReturnInspectionPanel, CommTimeline
 │   ├── lib/
 │   │   ├── supabase/
-│   │   │   ├── client.ts                  # Browser client (anon key only)
+│   │   │   ├── client.ts                  # Browser client (publishable key only)
 │   │   │   ├── server.ts                  # SSR cookie client (@supabase/ssr)
 │   │   │   ├── middleware.ts
-│   │   │   └── admin.ts                   # `import "server-only"` elevated service-role client
+│   │   │   └── admin.ts                   # `import "server-only"` elevated secret-key client
 │   │   ├── domain/                        # Pure TS state machines, NGN math, WhatsApp safe builder
 │   │   │   ├── inventory.ts
 │   │   │   ├── orders.ts
