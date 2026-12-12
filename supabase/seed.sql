@@ -1,0 +1,22 @@
+-- =============================================================================
+-- TIANAH EMPIRE — Supabase Database Seed Template (Phase 2 — Step 4B.2)
+-- =============================================================================
+-- Status: INTENTIONALLY EMPTY / NON-DESTRUCTIVE TEMPLATE
+-- Note: supabase/config.toml keeps [db.seed] enabled = false until owner approval.
+--
+-- Per PHASE_2_STEP_4A_DATABASE_MIGRATION_REVIEW_V7_1.md (Section 11.2):
+-- Do NOT invent storefront categories, category-level reservation policies,
+-- initial catalog products, or seed user accounts/credentials without explicit
+-- owner sign-off on:
+--
+--   [S1] Initial Catalog Categories & Slugs (public.categories)
+--   [S2] Initial Default Sales Workflow per Category
+--        ('whatsapp_enquiry' vs 'reservation_hold')
+--
+-- Once owner-approved S1/S2 values are provided, replace this notice with
+-- idempotent INSERT ... ON CONFLICT (slug) DO NOTHING statements for
+-- public.categories (and any owner-approved catalog rows). Never insert mock
+-- customer PII, admin credentials, or API secrets here.
+-- =============================================================================
+
+SELECT 1; -- No-op statement so seed execution succeeds cleanly without seeding unapproved rows.

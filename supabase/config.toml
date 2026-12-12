@@ -15,10 +15,12 @@ max_rows = 1000
 enabled = false
 
 [db]
-# Match the PostgreSQL major version of your independently owned Supabase project (e.g., 15 or 17).
+# IMPORTANT: Do NOT assume major_version = 15 matches your remote Supabase project blindly.
+# Compare this value with the actual PostgreSQL major version on your Supabase staging database
+# (e.g. via Supabase Dashboard -> Settings -> Infrastructure or `SELECT version();`) before running local/staging CLI commands.
 port = 54322
 shadow_port = 54320
-major_version = 15
+major_version = 17
 
 [db.pooler]
 enabled = false
@@ -32,8 +34,8 @@ enabled = true
 schema_paths = []
 
 [db.seed]
-# Remains disabled until owner confirms initial structural categories (V7.1 Section 11.2 Decisions S1-S2)
-# and supabase/seed.sql is authored. Never include fake products, test accounts, or plaintext secrets.
+# A non-destructive placeholder supabase/seed.sql exists, but seeding remains disabled until the owner confirms
+# initial structural categories (V7.1 Section 11.2 Decisions S1-S2). Never include fake products, test accounts, or plaintext secrets.
 enabled = false
 sql_paths = ["./seed.sql"]
 
@@ -47,9 +49,8 @@ api_url = "http://127.0.0.1"
 
 [storage]
 enabled = true
-# Bucket-specific limits are configured in Migration 07 (07_storage_buckets_and_policies.sql).
-# UNRESOLVED BLOCKER (V7.1 Section 11.1 Decision B1): pattern-deliverables file_size_limit is NOT set here
-# and must be owner-confirmed before implementing or applying Migration 07.
+# Bucket privacy, MIME allowlists, and file-size caps (including pattern-deliverables = 52428800 bytes / 50 MiB, private)
+# are enforced in Migration 07 (20261212000700_07_storage_buckets_and_policies.sql).
 
 [auth]
 enabled = true

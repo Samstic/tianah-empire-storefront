@@ -21,7 +21,7 @@ Version 7.1 applies targeted corrections to V7 while preserving TIANAH EMPIRE's 
 2. **Strict Enquiry Outcome Input Validation *(V7.1 Correction)***:
    - `[R8B] record_enquiry_outcome()` now validates `p_outcome_status` at entry (before lock acquisition or table mutation) against the exact six owner-approved outcomes (`'sale_confirmed'`, `'customer_cancelled'`, `'no_response'`, `'price_not_agreed'`, `'item_unavailable'`, `'other'`), rejecting `NULL`, unknown values, and derived-only statuses (`'partial_sale'`, `'converted_to_order'`, `'sale_reversed'`) with `SQLSTATE '22023'` and zero partial changes, verified by new executable `Test 22`.
 3. **Reassessed Owner Decision Register *(V7.1 Correction)***:
-   - Retains `pattern-deliverables` maximum file size (`<OWNER_APPROVED_PATTERN_MAX_BYTES>`) as the sole storage-bucket configuration decision required prior to creating that bucket in Migration `07`.
+   - Approves `pattern-deliverables` maximum file size at **`52428800` bytes (50 MiB)** with private access (`public = false`) in Migration `07` (`Step 4B.2`).
    - Reclassifies initial catalog category lists and category-level workflow overrides as non-blocking seed-data/catalog configuration decisions (`supabase/seed.sql`), preserving `'whatsapp_enquiry'` as the schema default workflow and inventing no categories or reservation policies.
 4. **Preserved V7 Hardening**:
    - Retains V7 reservation workflow enforcement (`_create_whatsapp_enquiry_core()`, `[R8A]`, `[R8B]`), `_reverse_order_impact_for_item_locked()` converted-order reconciliation, strict payment schedule validation (`[R12]` + deferred `[T17]`), `[T11]` scoping, `[R17]` explicit null check, V6 blocker fixes, and V7 Tests 1–19 & 21.
@@ -2001,7 +2001,7 @@ AS $$
   SELECT
     p.id AS product_id,
     public.resolve_product_sales_workflow(p.sales_workflow_override, p.category_id) AS effective_workflow,
-    pg_catalog.greatest(
+    GREATEST(
       p.stock_quantity - COALESCE((
         SELECT pg_catalog.sum(r.quantity)::integer
         FROM public.inventory_reservations r
@@ -2024,18 +2024,31 @@ $$;
 REVOKE ALL ON FUNCTION public.get_public_product_availability(uuid[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_public_product_availability(uuid[]) TO anon, authenticated, service_role;
 
--- [R4] bootstrap_initial_admin() (service_role ONLY, one-time forever)
+-- [R4] bootstrap_initial_admin() (service_role ONLY, one-time forever; Owner-approved Option A email verification)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_admin_audit_logs_single_bootstrap
+  ON public.admin_audit_logs (action) WHERE action = 'admin.bootstrapped';
+
 CREATE OR REPLACE FUNCTION public.bootstrap_initial_admin()
 RETURNS uuid LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, auth
 AS $$
 DECLARE
+  v_owner_email constant text := 'seyontovisode2@gmail.com';
+  v_jwt_role text := NULLIF(
+    COALESCE(
+      NULLIF(pg_catalog.current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ),
+    ''
+  );
   v_target_id uuid;
   v_email text;
+  v_current_role text;
+  v_match_count integer := 0;
+  v_row record;
 BEGIN
   IF NOT (
-    pg_catalog.current_setting('request.jwt.claim.role', true) = 'service_role'
-    OR (NULLIF(pg_catalog.current_setting('request.jwt.claim.role', true), '') IS NULL
-        AND session_user IN ('postgres', 'supabase_admin'))
+    v_jwt_role = 'service_role'
+    OR (v_jwt_role IS NULL AND session_user IN ('postgres', 'supabase_admin'))
   ) THEN
     RAISE EXCEPTION 'bootstrap_initial_admin() requires service_role.' USING ERRCODE = '42501';
   END IF;
@@ -2047,19 +2060,58 @@ BEGIN
     RAISE EXCEPTION 'Initial administrator bootstrap already completed.' USING ERRCODE = '42501';
   END IF;
 
-  SELECT u.id, pg_catalog.lower(u.email) INTO v_target_id, v_email
-  FROM auth.users u JOIN public.profiles p ON p.id = u.id
-  WHERE pg_catalog.lower(u.email) = 'seyontovisode2@gmail.com'
-    AND u.email_confirmed_at IS NOT NULL AND u.deleted_at IS NULL AND COALESCE(u.is_anonymous, false) = false
-  FOR UPDATE OF p LIMIT 1;
+  FOR v_row IN
+    SELECT u.id, pg_catalog.lower(pg_catalog.btrim(u.email)) AS norm_email, p.role AS profile_role
+    FROM auth.users u
+    JOIN public.profiles p ON p.id = u.id
+    WHERE pg_catalog.lower(pg_catalog.btrim(u.email)) = v_owner_email
+      AND u.email_confirmed_at IS NOT NULL
+      AND u.deleted_at IS NULL
+      AND COALESCE(u.is_anonymous, false) = false
+      AND (u.banned_until IS NULL OR u.banned_until <= pg_catalog.now())
+    ORDER BY u.id ASC
+    FOR UPDATE OF p
+  LOOP
+    v_match_count := v_match_count + 1;
+    v_target_id := v_row.id;
+    v_email := v_row.norm_email;
+    v_current_role := v_row.profile_role;
+  END LOOP;
 
-  IF v_target_id IS NULL THEN
+  IF v_match_count = 0 OR v_target_id IS NULL THEN
     RAISE EXCEPTION 'Verified initial admin account not found.' USING ERRCODE = 'P0002';
   END IF;
+  IF v_match_count > 1 THEN
+    RAISE EXCEPTION 'Ambiguous verified initial admin account match.' USING ERRCODE = 'P0001';
+  END IF;
+  IF v_current_role IS DISTINCT FROM 'customer' THEN
+    RAISE EXCEPTION 'Initial admin target profile is not eligible for bootstrap.' USING ERRCODE = '42501';
+  END IF;
 
-  UPDATE public.profiles SET role = 'admin', email = v_email, updated_at = pg_catalog.now() WHERE id = v_target_id;
+  UPDATE public.profiles
+  SET role = 'admin',
+      email = v_email,
+      updated_at = pg_catalog.now()
+  WHERE id = v_target_id
+    AND role = 'customer';
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Initial admin target profile update rejected.' USING ERRCODE = '42501';
+  END IF;
+
   INSERT INTO public.admin_audit_logs (actor_id, action, entity_type, entity_id, changes)
-  VALUES (v_target_id, 'admin.bootstrapped', 'profiles', v_target_id, pg_catalog.jsonb_build_object('role', 'admin', 'email', v_email));
+  VALUES (
+    v_target_id,
+    'admin.bootstrapped',
+    'profiles',
+    v_target_id,
+    pg_catalog.jsonb_build_object(
+      'from_role', v_current_role,
+      'to_role', 'admin',
+      'verification_method', 'confirmed_owner_auth_email'
+    )
+  );
+
   RETURN v_target_id;
 END;
 $$;
@@ -2231,7 +2283,7 @@ BEGIN
     v_available_qty := v_product.stock_quantity - v_held_qty;
     IF v_product.status = 'reserved' OR v_available_qty < v_item.quantity OR v_item.quantity <= 0 THEN
       RAISE EXCEPTION 'Product % is currently reserved under an active hold or lacks unreserved stock (% available).',
-        v_product.title, pg_catalog.greatest(v_available_qty, 0) USING ERRCODE = 'P0001';
+        v_product.title, GREATEST(v_available_qty, 0) USING ERRCODE = 'P0001';
     END IF;
 
     IF v_first_title = '' THEN v_first_title := v_product.title; END IF;
@@ -2467,7 +2519,7 @@ BEGIN
       v_available_qty := v_prod.stock_quantity - v_held_qty;
       IF v_prod.status <> 'active' OR v_available_qty < v_ei.requested_quantity THEN
         RAISE EXCEPTION 'Product % has an active reservation hold or insufficient available stock (% available).',
-          v_prod.title, pg_catalog.greatest(v_available_qty, 0) USING ERRCODE = 'P0001';
+          v_prod.title, GREATEST(v_available_qty, 0) USING ERRCODE = 'P0001';
       END IF;
       IF v_prod.is_one_of_one AND (v_prod.confirmed_sale_enquiry_id IS NOT NULL OR v_prod.confirmed_sale_order_id IS NOT NULL) THEN
         RAISE EXCEPTION 'One-of-one item % already has a confirmed buyer.', v_prod.title USING ERRCODE = '23505';
@@ -2692,7 +2744,7 @@ BEGIN
       v_available_qty := v_prod.stock_quantity - v_held_qty;
       IF v_prod.status <> 'active' OR v_available_qty < v_ei.requested_quantity THEN
         RAISE EXCEPTION 'Product % is held or lacks available stock (% available).',
-          v_prod.title, pg_catalog.greatest(v_available_qty, 0) USING ERRCODE = 'P0001';
+          v_prod.title, GREATEST(v_available_qty, 0) USING ERRCODE = 'P0001';
       END IF;
       IF v_prod.is_one_of_one AND (v_prod.confirmed_sale_enquiry_id IS NOT NULL OR v_prod.confirmed_sale_order_id IS NOT NULL) THEN
         RAISE EXCEPTION 'One-of-one item % already has a confirmed buyer.', v_prod.title USING ERRCODE = '23505';
@@ -3846,7 +3898,7 @@ BEGIN
       'Customer ' || p_decision || ' agreement v' || v_version.version_number || '.', p_customer_id);
   ELSE
     IF p_decision = 'confirmed' THEN
-      v_outstanding := pg_catalog.greatest(v_version.total_agreed_minor - v_custom.amount_verified_minor, 0);
+      v_outstanding := GREATEST(v_version.total_agreed_minor - v_custom.amount_verified_minor, 0);
       v_pay_status := CASE
         WHEN v_custom.amount_verified_minor >= v_version.total_agreed_minor THEN 'fully_verified'
         WHEN v_custom.amount_verified_minor > 0 THEN 'partially_verified' ELSE 'unpaid' END;
@@ -4214,7 +4266,7 @@ BEGIN
     WHERE id = v_pay.id;
 
     v_verified_sum := v_prior_verified + v_pay.amount_minor;
-    v_outstanding := pg_catalog.greatest(COALESCE(v_custom.agreed_total_minor, v_version.total_agreed_minor) - v_verified_sum, 0);
+    v_outstanding := GREATEST(COALESCE(v_custom.agreed_total_minor, v_version.total_agreed_minor) - v_verified_sum, 0);
     v_pay_status := CASE
       WHEN v_verified_sum >= COALESCE(v_custom.agreed_total_minor, v_version.total_agreed_minor) THEN 'fully_verified'
       WHEN v_verified_sum > 0 THEN 'partially_verified' ELSE 'unpaid' END;
@@ -4332,7 +4384,7 @@ BEGIN
   IF v_pay.custom_request_id IS NOT NULL THEN
     SELECT COALESCE(pg_catalog.sum(amount_minor), 0)::integer INTO v_verified_sum
     FROM public.payments WHERE custom_request_id = v_custom.id AND status = 'verified';
-    v_outstanding := pg_catalog.greatest(COALESCE(v_custom.agreed_total_minor, 0) - v_verified_sum, 0);
+    v_outstanding := GREATEST(COALESCE(v_custom.agreed_total_minor, 0) - v_verified_sum, 0);
     v_pay_status := CASE
       WHEN v_custom.agreed_total_minor IS NOT NULL AND v_verified_sum >= v_custom.agreed_total_minor THEN 'fully_verified'
       WHEN v_verified_sum > 0 THEN 'partially_verified' ELSE 'unpaid' END;
@@ -4899,20 +4951,172 @@ initiated ──(wa.me)──▶ whatsapp_redirected ──▶ in_negotiation / 
 All 4 private buckets disable direct client (`anon` / `authenticated`) `storage.objects` policies. Signed upload/read URLs (5–15 min TTL) are issued exclusively by `POST /api/uploads/sign` (`import "server-only"`) after verifying `auth.uid()` OR valid HMAC guest cookie + active unrevoked `order_access_tokens`.
 
 ```sql
--- PROPOSED SQL — NOT EXECUTED (pattern-deliverables cap awaits owner decision in Section 11.1)
+-- PROPOSED SQL — NOT EXECUTED (Owner-approved B1 cap: pattern-deliverables = 52428800 bytes / 50 MiB, private)
 INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 VALUES
   ('product-media', 'product-media', true, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
   ('custom-references', 'custom-references', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
   ('payment-proofs', 'payment-proofs', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
   ('return-evidence', 'return-evidence', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
-  ('pattern-deliverables', 'pattern-deliverables', false, NULL /* <OWNER_APPROVED_PATTERN_MAX_BYTES> */, ARRAY['application/pdf', 'image/png', 'image/jpeg', 'application/zip'])
-ON CONFLICT (id) DO NOTHING;
+  ('pattern-deliverables', 'pattern-deliverables', false, 52428800, ARRAY['application/pdf', 'image/png', 'image/jpeg', 'application/zip'])
+ON CONFLICT (id) DO UPDATE
+SET
+  name = EXCLUDED.name,
+  public = EXCLUDED.public,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
 
+DROP POLICY IF EXISTS product_media_public_read ON storage.objects;
 CREATE POLICY product_media_public_read ON storage.objects FOR SELECT TO public USING (bucket_id = 'product-media');
+DROP POLICY IF EXISTS product_media_admin_insert ON storage.objects;
 CREATE POLICY product_media_admin_insert ON storage.objects FOR INSERT TO authenticated WITH CHECK (bucket_id = 'product-media' AND public.is_admin());
+DROP POLICY IF EXISTS product_media_admin_update ON storage.objects;
 CREATE POLICY product_media_admin_update ON storage.objects FOR UPDATE TO authenticated USING (bucket_id = 'product-media' AND public.is_admin()) WITH CHECK (bucket_id = 'product-media' AND public.is_admin());
+DROP POLICY IF EXISTS product_media_admin_delete ON storage.objects;
 CREATE POLICY product_media_admin_delete ON storage.objects FOR DELETE TO authenticated USING (bucket_id = 'product-media' AND public.is_admin());
+
+-- Reusable post-upsert verification function: ensures existing buckets can never silently retain
+-- incompatible settings and private buckets retain zero direct storage.objects policies.
+CREATE OR REPLACE FUNCTION public.verify_storage_buckets_and_policies()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, storage
+AS $$
+DECLARE
+  v_jwt_role text := NULLIF(
+    COALESCE(
+      NULLIF(pg_catalog.current_setting('request.jwt.claim.role', true), ''),
+      NULLIF(pg_catalog.current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'
+    ),
+    ''
+  );
+  v_expected record;
+  v_actual record;
+  v_dup_name_cnt integer;
+  v_bad_policy_cnt integer;
+  v_public_policy_cnt integer;
+  v_unexpected_product_policy_cnt integer;
+  v_storage_rls boolean;
+BEGIN
+  IF NOT (
+    v_jwt_role = 'service_role'
+    OR (v_jwt_role IS NULL AND session_user IN ('postgres', 'supabase_admin'))
+  ) THEN
+    RAISE EXCEPTION 'verify_storage_buckets_and_policies() requires service_role.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  SELECT c.relrowsecurity
+  INTO v_storage_rls
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'storage'
+    AND c.relname = 'objects';
+
+  IF v_storage_rls IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'RLS must remain enabled on storage.objects.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  FOR v_expected IN
+    SELECT *
+    FROM (
+      VALUES
+        ('product-media'::text, true, 5242880::bigint, ARRAY['image/jpeg', 'image/png', 'image/webp']::text[]),
+        ('custom-references'::text, false, 5242880::bigint, ARRAY['image/jpeg', 'image/png', 'image/webp']::text[]),
+        ('payment-proofs'::text, false, 5242880::bigint, ARRAY['image/jpeg', 'image/png', 'image/webp', 'application/pdf']::text[]),
+        ('return-evidence'::text, false, 5242880::bigint, ARRAY['image/jpeg', 'image/png', 'image/webp']::text[]),
+        ('pattern-deliverables'::text, false, 52428800::bigint, ARRAY['application/pdf', 'image/png', 'image/jpeg', 'application/zip']::text[])
+    ) AS t(id, req_public, req_limit, req_mimes)
+  LOOP
+    SELECT id, name, public, file_size_limit, allowed_mime_types
+    INTO v_actual
+    FROM storage.buckets
+    WHERE id = v_expected.id;
+
+    IF v_actual.id IS NULL
+       OR v_actual.name IS DISTINCT FROM v_expected.id
+       OR v_actual.public IS DISTINCT FROM v_expected.req_public
+       OR v_actual.file_size_limit IS DISTINCT FROM v_expected.req_limit
+       OR v_actual.allowed_mime_types IS DISTINCT FROM v_expected.req_mimes THEN
+      RAISE EXCEPTION 'Storage bucket % has missing or incompatible configuration (public=%, limit=%, mimes=%).',
+        v_expected.id, v_actual.public, v_actual.file_size_limit, v_actual.allowed_mime_types
+        USING ERRCODE = 'P0001';
+    END IF;
+  END LOOP;
+
+  SELECT pg_catalog.count(*)::integer
+  INTO v_dup_name_cnt
+  FROM storage.buckets
+  WHERE name IN ('product-media', 'custom-references', 'payment-proofs', 'return-evidence', 'pattern-deliverables')
+    AND id IS DISTINCT FROM name;
+
+  IF v_dup_name_cnt > 0 THEN
+    RAISE EXCEPTION 'Conflicting storage.buckets row detected with mismatched id/name.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT pg_catalog.count(*)::integer
+  INTO v_bad_policy_cnt
+  FROM pg_catalog.pg_policies
+  WHERE schemaname = 'storage'
+    AND tablename = 'objects'
+    AND (
+      qual ILIKE '%custom-references%' OR with_check ILIKE '%custom-references%'
+      OR qual ILIKE '%payment-proofs%' OR with_check ILIKE '%payment-proofs%'
+      OR qual ILIKE '%return-evidence%' OR with_check ILIKE '%return-evidence%'
+      OR qual ILIKE '%pattern-deliverables%' OR with_check ILIKE '%pattern-deliverables%'
+    );
+
+  IF v_bad_policy_cnt > 0 THEN
+    RAISE EXCEPTION 'Unexpected direct storage.objects policy detected on private buckets.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT pg_catalog.count(*)::integer
+  INTO v_public_policy_cnt
+  FROM pg_catalog.pg_policies
+  WHERE schemaname = 'storage'
+    AND tablename = 'objects'
+    AND (
+      (policyname = 'product_media_public_read' AND cmd = 'SELECT' AND qual ILIKE '%product-media%')
+      OR (policyname = 'product_media_admin_insert' AND cmd = 'INSERT' AND with_check ILIKE '%product-media%' AND with_check ILIKE '%is_admin()%')
+      OR (policyname = 'product_media_admin_update' AND cmd = 'UPDATE' AND qual ILIKE '%product-media%' AND qual ILIKE '%is_admin()%' AND with_check ILIKE '%product-media%' AND with_check ILIKE '%is_admin()%')
+      OR (policyname = 'product_media_admin_delete' AND cmd = 'DELETE' AND qual ILIKE '%product-media%' AND qual ILIKE '%is_admin()%')
+    );
+
+  IF v_public_policy_cnt <> 4 THEN
+    RAISE EXCEPTION 'Missing or altered product-media storage.objects policies (expected 4, found %).', v_public_policy_cnt
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT pg_catalog.count(*)::integer
+  INTO v_unexpected_product_policy_cnt
+  FROM pg_catalog.pg_policies
+  WHERE schemaname = 'storage'
+    AND tablename = 'objects'
+    AND (qual ILIKE '%product-media%' OR with_check ILIKE '%product-media%')
+    AND policyname NOT IN (
+      'product_media_public_read',
+      'product_media_admin_insert',
+      'product_media_admin_update',
+      'product_media_admin_delete'
+    );
+
+  IF v_unexpected_product_policy_cnt > 0 THEN
+    RAISE EXCEPTION 'Unexpected extra storage.objects policy detected for product-media.'
+      USING ERRCODE = 'P0001';
+  END IF;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.verify_storage_buckets_and_policies() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.verify_storage_buckets_and_policies() TO service_role;
+
+DO $$
+BEGIN
+  PERFORM public.verify_storage_buckets_and_policies();
+END $$;
 ```
 
 | Bucket | Who Can Request Signed Upload | Who Can Request Signed Read | DB Path & RPC Enforcement |
@@ -4932,10 +5136,10 @@ CREATE POLICY product_media_admin_delete ON storage.objects FOR DELETE TO authen
 4. `YYYYMMDDHHMMSS_04_custom_requests_and_attachments.sql` — `custom_requests`, `custom_request_attachments`, `validate_custom_request_integrity()`, `validate_custom_attachment_ownership()`, RLS.
 5. `YYYYMMDDHHMMSS_05_agreements_and_schedules.sql` — `agreements`, `agreement_versions`, deferred `fk_agreements_current_version_same_agreement`, `payment_schedule_items`, immutability triggers (`[T9]`, `[T10]`), deferred `[T17] verify_payment_schedule_on_commit()` triggers, RLS.
 6. `YYYYMMDDHHMMSS_06_payments_deliveries_returns_logs.sql` — `payments`, `deliveries`, `thrift_return_requests` (`chk_returns_category_type_matrix`, `chk_returns_24h_eligibility`, `chk_returns_decision_resolution_rules`), `thrift_return_evidence`, `communication_logs`, `notification_logs`, `admin_notifications`, `admin_audit_logs`, `protect_derived_financial_and_decision_columns()`, integrity/audit & deferred return-evidence triggers, RLS.
-7. `YYYYMMDDHHMMSS_07_storage_buckets_and_policies.sql` — 5 buckets (pending Section 11.1 decision `B1` on `pattern-deliverables` max bytes) + `product-media` policies.
+7. `YYYYMMDDHHMMSS_07_storage_buckets_and_policies.sql` — 5 buckets (`ON CONFLICT (id) DO UPDATE`, `pattern-deliverables` private `52428800` bytes / 50 MiB), repeatable `product-media` policies, and `service_role`-guarded `verify_storage_buckets_and_policies()` invoked post-upsert.
 8. `YYYYMMDDHHMMSS_08_atomic_rpcs_and_bootstrap.sql` — All internal helpers & split RPCs (`bootstrap_initial_admin` .. `update_guest_notification_preference`, including `_reverse_order_impact_for_item_locked`, `admin_reverse_enquiry_item_sale`, hardened `record_enquiry_outcome`, and separated `reverse_payment`) + strict `REVOKE`/`GRANT`.
 9. `supabase/seed.sql` — Non-blocking initial category configuration (`S1`–`S2` in Section 11.2, preserving `'whatsapp_enquiry'` default; optional and deferrable after Migrations `01`–`08`, with zero fake products or plaintext secrets).
-- **Checkpoints (Future Step 4B)**: Execute Section 10.1 verification suite in rollback/test DB, run concurrency tests (Section 10.2), generate `src/types/database.ts`, wire `src/lib/supabase/{client,server,admin}.ts`, and run `npm run typecheck && npm run lint && npm run build`.
+- **Checkpoints (Future Step 4B)**: Execute Section 10.1 verification suite (`Tests 1–25`) in rollback/test DB, run concurrency tests (Section 10.2), generate `src/types/database.ts`, wire `src/lib/supabase/{client,server,admin}.ts`, and run `npm run typecheck && npm run lint && npm run build`.
 
 ---
 
@@ -4955,7 +5159,7 @@ CREATE POLICY product_media_admin_delete ON storage.objects FOR DELETE TO authen
 
 > **Execution Notice**: All SQL in Section 10.1 is **PROPOSED SQL — NOT EXECUTED**. Static DDL/trigger/RPC consistency has been reviewed at the specification level only; **no live PostgreSQL execution has been performed yet**. Section 10.1 is authored as an atomic rollback transaction (`BEGIN; ... ROLLBACK;`) to run in Step 4B against a provisioned test/staging database once migrations 01–08 are applied.
 
-### 10.1 Complete Executable SQL Verification Suite (`BEGIN; ... ROLLBACK;` — Tests 1–22)
+### 10.1 Complete Executable SQL Verification Suite (`BEGIN; ... ROLLBACK;` — Tests 1–25)
 
 ```sql
 -- PROPOSED TEST SQL — NOT EXECUTED (Run in Step 4B test/staging database)
@@ -6521,6 +6725,447 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Test 23 (Step 4B.2): get_public_product_availability() calculated remaining_stock, effective_status, GREATEST() clamp & anon execution
+DO $$
+DECLARE
+  v_cat uuid := gen_random_uuid();
+  v_p_active uuid := gen_random_uuid();
+  v_p_held uuid := gen_random_uuid();
+  v_p_multi uuid := gen_random_uuid();
+  v_p_expired uuid := gen_random_uuid();
+  v_p_sold uuid := gen_random_uuid();
+  v_ord_held uuid;
+  v_ord_multi uuid;
+  v_ord_exp uuid := gen_random_uuid();
+  v_wf text;
+  v_rem integer;
+  v_st text;
+  v_cnt integer;
+BEGIN
+  PERFORM pg_catalog.set_config('tianah.rpc_context', '', true);
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
+
+  INSERT INTO public.categories (id, name, slug, default_sales_workflow)
+  VALUES (v_cat, 'Avail T23', 'avail-t23', 'reservation_hold');
+
+  INSERT INTO public.products (id, category_id, title, slug, description, product_type, condition_grade, size_label, listed_price_minor, is_one_of_one, stock_quantity, status)
+  VALUES
+    (v_p_active, v_cat, 'T23 Active', 't23-active', 'Silk', 'thrift', 'mint', 'S', 1500000, true, 1, 'active'),
+    (v_p_held, v_cat, 'T23 Held', 't23-held', 'Silk', 'thrift', 'mint', 'M', 1800000, true, 1, 'active'),
+    (v_p_multi, v_cat, 'T23 Multi', 't23-multi', 'Silk', 'thrift', 'mint', 'L', 2000000, false, 3, 'active'),
+    (v_p_expired, v_cat, 'T23 Expired', 't23-expired', 'Silk', 'thrift', 'mint', 'S', 2100000, true, 1, 'reserved'),
+    (v_p_sold, v_cat, 'T23 Sold', 't23-sold', 'Silk', 'thrift', 'mint', 'M', 2200000, true, 0, 'sold');
+
+  v_ord_held := public.create_guest_order_with_reservation(
+    'Ada', '+2348011123001', NULL, 'whatsapp_only', 'pickup', NULL, NULL,
+    pg_catalog.now(), 'TE-ORD-20261212-T231', pg_catalog.repeat('r', 64),
+    pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_p_held, 'quantity', 1))
+  );
+
+  v_ord_multi := public.create_guest_order_with_reservation(
+    'Bola', '+2348011123002', NULL, 'whatsapp_only', 'pickup', NULL, NULL,
+    pg_catalog.now(), 'TE-ORD-20261212-T232', pg_catalog.repeat('s', 64),
+    pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_p_multi, 'quantity', 2))
+  );
+
+  -- Insert an expired held reservation for v_p_expired & an over-held quantity on v_p_multi to exercise GREATEST(..., 0)
+  INSERT INTO public.orders (
+    id, order_number, origin_workflow, customer_name, customer_whatsapp, notification_preference,
+    requested_fulfilment_preference, listed_subtotal_minor, reservation_expires_at, status,
+    returns_policy_acknowledged_at, created_at, updated_at
+  ) VALUES (
+    v_ord_exp, 'TE-ORD-20261212-T233', 'reservation_hold', 'Chika', '+2348011123003', 'whatsapp_only',
+    'pickup', 2100000, pg_catalog.now() - interval '1 hour', 'pending_whatsapp',
+    pg_catalog.now() - interval '25 hours', pg_catalog.now() - interval '25 hours', pg_catalog.now() - interval '25 hours'
+  );
+
+  INSERT INTO public.inventory_reservations (order_id, product_id, is_one_of_one, quantity, status, expires_at, created_at)
+  VALUES (v_ord_exp, v_p_expired, true, 1, 'held', pg_catalog.now() - interval '1 hour', pg_catalog.now() - interval '25 hours');
+
+  EXECUTE 'SET LOCAL ROLE anon';
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'anon', true);
+
+  SELECT effective_workflow, remaining_stock, effective_status INTO v_wf, v_rem, v_st
+  FROM public.get_public_product_availability(ARRAY[v_p_active]);
+  IF v_wf <> 'reservation_hold' OR v_rem <> 1 OR v_st <> 'active' THEN
+    RAISE EXCEPTION 'FAIL: T23 active availability mismatch (wf=%, rem=%, st=%)!', v_wf, v_rem, v_st;
+  END IF;
+
+  SELECT remaining_stock, effective_status INTO v_rem, v_st
+  FROM public.get_public_product_availability(ARRAY[v_p_held]);
+  IF v_rem <> 0 OR v_st <> 'reserved' THEN
+    RAISE EXCEPTION 'FAIL: T23 held availability mismatch (rem=%, st=%)!', v_rem, v_st;
+  END IF;
+
+  SELECT remaining_stock, effective_status INTO v_rem, v_st
+  FROM public.get_public_product_availability(ARRAY[v_p_multi]);
+  IF v_rem <> 1 OR v_st <> 'active' THEN
+    RAISE EXCEPTION 'FAIL: T23 multi-unit availability mismatch (rem=%, st=%)!', v_rem, v_st;
+  END IF;
+
+  SELECT remaining_stock, effective_status INTO v_rem, v_st
+  FROM public.get_public_product_availability(ARRAY[v_p_expired]);
+  IF v_rem <> 1 OR v_st <> 'active' THEN
+    RAISE EXCEPTION 'FAIL: T23 expired hold availability mismatch (rem=%, st=%)!', v_rem, v_st;
+  END IF;
+
+  SELECT COUNT(*) INTO v_cnt FROM public.get_public_product_availability(ARRAY[v_p_sold]);
+  IF v_cnt <> 0 THEN
+    RAISE EXCEPTION 'FAIL: T23 sold product returned by public availability RPC!';
+  END IF;
+
+  RESET ROLE;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
+
+  -- Test GREATEST(..., 0) clamp when held sum > physical stock_quantity
+  INSERT INTO public.inventory_reservations (order_id, product_id, is_one_of_one, quantity, status, expires_at, created_at)
+  VALUES (v_ord_held, v_p_multi, false, 5, 'held', pg_catalog.now() + interval '24 hours', pg_catalog.now());
+
+  SELECT remaining_stock INTO v_rem FROM public.get_public_product_availability(ARRAY[v_p_multi]);
+  IF v_rem <> 0 THEN
+    RAISE EXCEPTION 'FAIL: T23 GREATEST() did not clamp negative remaining_stock to 0 (got %)!', v_rem;
+  END IF;
+END $$;
+
+-- Test 24 (Step 4B.2): Migration 07 verify_storage_buckets_and_policies() enforcement, conflict remediation & isolation
+DO $$
+DECLARE
+  v_pub boolean;
+  v_lim bigint;
+  v_mimes text[];
+BEGIN
+  -- 1. Least-privilege EXECUTE assertions on verify_storage_buckets_and_policies()
+  IF pg_catalog.has_function_privilege('anon', 'public.verify_storage_buckets_and_policies()', 'EXECUTE')
+     OR pg_catalog.has_function_privilege('authenticated', 'public.verify_storage_buckets_and_policies()', 'EXECUTE')
+     OR NOT pg_catalog.has_function_privilege('service_role', 'public.verify_storage_buckets_and_policies()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: T24 verify_storage_buckets_and_policies() EXECUTE grants violate least privilege!';
+  END IF;
+
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'authenticated', true);
+  BEGIN
+    PERFORM public.verify_storage_buckets_and_policies();
+    RAISE EXCEPTION 'FAIL: T24 authenticated caller executed verify_storage_buckets_and_policies()!';
+  EXCEPTION WHEN insufficient_privilege OR SQLSTATE '42501' THEN NULL;
+  END;
+  RESET ROLE;
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
+
+  -- 2. Valid post-Migration 07 state passes actual Migration 07 verification function cleanly & preserves settings
+  PERFORM public.verify_storage_buckets_and_policies();
+
+  SELECT public, file_size_limit, allowed_mime_types INTO v_pub, v_lim, v_mimes
+  FROM storage.buckets WHERE id = 'pattern-deliverables';
+  IF v_pub IS DISTINCT FROM false OR v_lim IS DISTINCT FROM 52428800
+     OR v_mimes IS DISTINCT FROM ARRAY['application/pdf', 'image/png', 'image/jpeg', 'application/zip']::text[] THEN
+    RAISE EXCEPTION 'FAIL: T24 valid pattern-deliverables settings altered unexpectedly (public=%, limit=%, mimes=%)!', v_pub, v_lim, v_mimes;
+  END IF;
+
+  -- 3. Simulate pre-existing misconfigured buckets; actual Migration 07 verifier must reject (P0001),
+  --    then Migration 07 ON CONFLICT (id) DO UPDATE remediates and verifier passes again
+  INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  VALUES
+    ('pattern-deliverables', 'pattern-deliverables', true, 1048576, ARRAY['text/plain']),
+    ('product-media', 'product-media', false, 1024, ARRAY['image/gif'])
+  ON CONFLICT (id) DO UPDATE
+  SET name = EXCLUDED.name, public = EXCLUDED.public, file_size_limit = EXCLUDED.file_size_limit, allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+  BEGIN
+    PERFORM public.verify_storage_buckets_and_policies();
+    RAISE EXCEPTION 'FAIL: T24 Migration 07 verifier did not reject pre-remediation misconfigured buckets!';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+  END;
+
+  INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  VALUES
+    ('product-media', 'product-media', true, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
+    ('custom-references', 'custom-references', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
+    ('payment-proofs', 'payment-proofs', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
+    ('return-evidence', 'return-evidence', false, 5242880, ARRAY['image/jpeg', 'image/png', 'image/webp']),
+    ('pattern-deliverables', 'pattern-deliverables', false, 52428800, ARRAY['application/pdf', 'image/png', 'image/jpeg', 'application/zip'])
+  ON CONFLICT (id) DO UPDATE
+  SET name = EXCLUDED.name, public = EXCLUDED.public, file_size_limit = EXCLUDED.file_size_limit, allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+  PERFORM public.verify_storage_buckets_and_policies();
+
+  -- 4. Incompatible drift scenarios must all be rejected (P0001) by verify_storage_buckets_and_policies()
+  --    and rolled back cleanly via isolated sub-blocks (P0999)
+  -- 4a. Privacy violation on pattern-deliverables (public = true)
+  BEGIN
+    UPDATE storage.buckets SET public = true WHERE id = 'pattern-deliverables';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted public=true on pattern-deliverables!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 4b. File-size limit drift on pattern-deliverables (deviation from 52428800 / 50 MiB)
+  BEGIN
+    UPDATE storage.buckets SET file_size_limit = 104857600 WHERE id = 'pattern-deliverables';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted non-50MiB limit on pattern-deliverables!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 4c. MIME restriction drift on pattern-deliverables
+  BEGIN
+    UPDATE storage.buckets SET allowed_mime_types = ARRAY['application/pdf']::text[] WHERE id = 'pattern-deliverables';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted altered MIME types on pattern-deliverables!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 4d. Bucket identity mismatch (id IS DISTINCT FROM name)
+  BEGIN
+    UPDATE storage.buckets SET name = 'custom-references-mismatch' WHERE id = 'custom-references';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted bucket id/name mismatch!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 4e. Direct storage.objects policy exposing a private bucket
+  BEGIN
+    EXECUTE 'CREATE POLICY t24_private_leak_test ON storage.objects FOR SELECT TO public USING (bucket_id = ''pattern-deliverables'')';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted direct private-bucket storage.objects policy!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 4f. Missing product-media admin ownership policy
+  BEGIN
+    EXECUTE 'DROP POLICY product_media_admin_insert ON storage.objects';
+    BEGIN
+      PERFORM public.verify_storage_buckets_and_policies();
+      RAISE EXCEPTION 'FAIL: T24 verifier accepted missing product-media admin insert policy!';
+    EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 5. Confirm all 5 buckets & policies remain valid and intact after sub-block rollbacks
+  PERFORM public.verify_storage_buckets_and_policies();
+END $$;
+
+ROLLBACK;
+
+-- Test 25 (Bootstrap Security — Isolated Rollback Transaction, Zero Pre-Existing Admins):
+-- Verifies service_role-only execution, customer/anon/spoofed-JWT rejection, zero email parameter,
+-- verified/active/unbanned owner account checks, normalization, failure rollback, one-time lock, and PII-free audit log.
+BEGIN;
+
+DO $$
+DECLARE
+  v_other_uid uuid := gen_random_uuid();
+  v_alias_uid uuid := gen_random_uuid();
+  v_owner_uid uuid := gen_random_uuid();
+  v_bootstrapped_id uuid;
+  v_fn_count integer;
+  v_fn_sig text;
+  v_admin_count integer;
+  v_audit_count integer;
+  v_owner_role text;
+  v_owner_email text;
+  v_other_role text;
+  v_alias_role text;
+  v_audit_changes jsonb;
+  v_profiles_rls boolean;
+  v_audit_rls boolean;
+BEGIN
+  -- 1. Static privilege, zero-arg signature, RLS, and unique index assertions
+  SELECT pg_catalog.count(*)::integer, pg_catalog.min(oid::regprocedure::text)
+  INTO v_fn_count, v_fn_sig
+  FROM pg_catalog.pg_proc p
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = 'public' AND p.proname = 'bootstrap_initial_admin';
+
+  IF v_fn_count <> 1 OR v_fn_sig <> 'bootstrap_initial_admin()' THEN
+    RAISE EXCEPTION 'FAIL: T25 expected single 0-arg bootstrap_initial_admin() signature (count=%, sig=%)!', v_fn_count, v_fn_sig;
+  END IF;
+
+  IF pg_catalog.has_function_privilege('anon', 'public.bootstrap_initial_admin()', 'EXECUTE')
+     OR pg_catalog.has_function_privilege('authenticated', 'public.bootstrap_initial_admin()', 'EXECUTE')
+     OR NOT pg_catalog.has_function_privilege('service_role', 'public.bootstrap_initial_admin()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'FAIL: T25 bootstrap_initial_admin() EXECUTE grants violate least privilege!';
+  END IF;
+
+  SELECT c.relrowsecurity INTO v_profiles_rls
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relname = 'profiles';
+
+  SELECT c.relrowsecurity INTO v_audit_rls
+  FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'public' AND c.relname = 'admin_audit_logs';
+
+  IF v_profiles_rls IS DISTINCT FROM true OR v_audit_rls IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'FAIL: T25 RLS not enabled on profiles or admin_audit_logs!';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_indexes
+    WHERE schemaname = 'public' AND tablename = 'admin_audit_logs' AND indexname = 'uq_admin_audit_logs_single_bootstrap'
+  ) THEN
+    RAISE EXCEPTION 'FAIL: T25 uq_admin_audit_logs_single_bootstrap index missing!';
+  END IF;
+
+  -- 2. Seed unrelated verified customer, verified similar-alias customer, and UNCONFIRMED owner account
+  INSERT INTO auth.users (id, email, email_confirmed_at)
+  VALUES
+    (v_other_uid, 'other_customer_t25@example.com', pg_catalog.now()),
+    (v_alias_uid, 'seyontovisode2+alias@gmail.com', pg_catalog.now()),
+    (v_owner_uid, 'seyontovisode2@gmail.com', NULL);
+
+  -- 3. Reject anon, authenticated, customer direct role update, and non-service JWT claims
+  EXECUTE 'SET LOCAL ROLE anon';
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 anon executed bootstrap_initial_admin()!';
+  EXCEPTION WHEN insufficient_privilege OR SQLSTATE '42501' THEN NULL;
+  END;
+  RESET ROLE;
+
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM pg_catalog.set_config('request.jwt.claim.sub', v_owner_uid::text, true);
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'authenticated', true);
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 authenticated customer executed bootstrap_initial_admin()!';
+  EXCEPTION WHEN insufficient_privilege OR SQLSTATE '42501' THEN NULL;
+  END;
+
+  BEGIN
+    UPDATE public.profiles SET role = 'admin' WHERE id = v_owner_uid;
+    RAISE EXCEPTION 'FAIL: T25 authenticated owner self-promoted via profiles!';
+  EXCEPTION WHEN insufficient_privilege OR SQLSTATE '42501' THEN NULL;
+  END;
+  RESET ROLE;
+
+  PERFORM pg_catalog.set_config('request.jwt.claim.sub', '', true);
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'authenticated', true);
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 request.jwt.claim.role=authenticated accepted!';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
+
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', '', true);
+  PERFORM pg_catalog.set_config('request.jwt.claims', '{"role":"authenticated"}', true);
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 request.jwt.claims authenticated accepted!';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
+
+  PERFORM pg_catalog.set_config('request.jwt.claims', '', true);
+  PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
+
+  -- 4. Reject unconfirmed owner (and prove +alias verified account cannot match) & verify clean failure state
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 unconfirmed owner account succeeded!';
+  EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
+  END;
+
+  SELECT pg_catalog.count(*)::integer INTO v_admin_count FROM public.profiles WHERE role = 'admin';
+  SELECT pg_catalog.count(*)::integer INTO v_audit_count FROM public.admin_audit_logs WHERE action = 'admin.bootstrapped';
+  IF v_admin_count <> 0 OR v_audit_count <> 0 THEN
+    RAISE EXCEPTION 'FAIL: T25 failed bootstrap mutated admin/audit state (admins=%, audits=%)!', v_admin_count, v_audit_count;
+  END IF;
+
+  -- 5. Reject confirmed-but-deleted, confirmed-but-banned, and confirmed-but-anonymous owner accounts
+  UPDATE auth.users SET email_confirmed_at = pg_catalog.now(), deleted_at = pg_catalog.now() WHERE id = v_owner_uid;
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 deleted owner account succeeded!';
+  EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
+  END;
+
+  UPDATE auth.users SET deleted_at = NULL, banned_until = pg_catalog.now() + interval '1 day' WHERE id = v_owner_uid;
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 banned owner account succeeded!';
+  EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
+  END;
+
+  UPDATE auth.users SET banned_until = NULL, is_anonymous = true WHERE id = v_owner_uid;
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 anonymous owner account succeeded!';
+  EXCEPTION WHEN SQLSTATE 'P0002' THEN NULL;
+  END;
+
+  -- 6. Pre-existing admin profile blocks bootstrap even when audit ledger is empty (rolled back via sub-block)
+  UPDATE auth.users SET is_anonymous = false WHERE id = v_owner_uid;
+  BEGIN
+    UPDATE public.profiles SET role = 'admin' WHERE id = v_other_uid;
+    BEGIN
+      PERFORM public.bootstrap_initial_admin();
+      RAISE EXCEPTION 'FAIL: T25 pre-existing admin did not block bootstrap!';
+    EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    END;
+    RAISE EXCEPTION USING ERRCODE = 'P0999';
+  EXCEPTION WHEN SQLSTATE 'P0999' THEN NULL;
+  END;
+
+  -- 7. Mixed-case + padded email normalizes and promotes ONLY verified active owner once
+  UPDATE auth.users SET email = '  SEYONTOVISODE2@GMAIL.COM  ' WHERE id = v_owner_uid;
+
+  v_bootstrapped_id := public.bootstrap_initial_admin();
+  IF v_bootstrapped_id IS DISTINCT FROM v_owner_uid THEN
+    RAISE EXCEPTION 'FAIL: T25 returned wrong profile UUID (%)!', v_bootstrapped_id;
+  END IF;
+
+  SELECT role, email INTO v_owner_role, v_owner_email FROM public.profiles WHERE id = v_owner_uid;
+  SELECT role INTO v_other_role FROM public.profiles WHERE id = v_other_uid;
+  SELECT role INTO v_alias_role FROM public.profiles WHERE id = v_alias_uid;
+  SELECT pg_catalog.count(*)::integer INTO v_admin_count FROM public.profiles WHERE role = 'admin';
+  SELECT pg_catalog.count(*)::integer INTO v_audit_count FROM public.admin_audit_logs WHERE action = 'admin.bootstrapped';
+  SELECT changes INTO v_audit_changes FROM public.admin_audit_logs WHERE action = 'admin.bootstrapped';
+
+  IF v_owner_role <> 'admin' OR v_owner_email <> 'seyontovisode2@gmail.com'
+     OR v_other_role <> 'customer' OR v_alias_role <> 'customer'
+     OR v_admin_count <> 1 OR v_audit_count <> 1
+     OR (v_audit_changes ->> 'to_role') <> 'admin'
+     OR (v_audit_changes ->> 'from_role') <> 'customer'
+     OR (v_audit_changes ? 'email') THEN
+    RAISE EXCEPTION 'FAIL: T25 post-bootstrap assertions failed (role=%, email=%, admins=%, audits=%, changes=%)!',
+      v_owner_role, v_owner_email, v_admin_count, v_audit_count, v_audit_changes;
+  END IF;
+
+  -- 8. Second invocation and duplicate bootstrap audit row are both strictly blocked
+  BEGIN
+    PERFORM public.bootstrap_initial_admin();
+    RAISE EXCEPTION 'FAIL: T25 repeat bootstrap invocation succeeded!';
+  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+  END;
+
+  BEGIN
+    INSERT INTO public.admin_audit_logs (actor_id, action, entity_type, entity_id, changes)
+    VALUES (v_owner_uid, 'admin.bootstrapped', 'profiles', v_owner_uid, '{}'::jsonb);
+    RAISE EXCEPTION 'FAIL: T25 duplicate admin.bootstrapped audit insert bypassed unique index!';
+  EXCEPTION WHEN unique_violation THEN NULL;
+  END;
+END $$;
+
 ROLLBACK;
 ```
 ### 10.2 Multi-Session Concurrency & Deadlock Test Specifications (Separate Multi-Connection CI / Step 4B Harness)
@@ -6542,6 +7187,9 @@ ROLLBACK;
 5. **Concurrent Converted-Order Item Reversal vs. Customer Payment Claim Submission**:
    - **Actors**: Admin Session A executes `admin_reverse_enquiry_item_sale(ei_1)` while Customer Session B concurrently calls `submit_guest_payment_claim(ord_1, v1, ...)`.
    - **Expected Locking & Outcome**: If A commits first, `orders.status` is `'negotiating'`/`'cancelled'` and `agreements.status` is `'superseded'`/`'cancelled'`; B blocks behind Level 3 `orders FOR UPDATE` and then fails in `[T11]`/`[R15]`. If B commits first, A acquires Level 6 `payments FOR UPDATE`, atomically rejects B's `'claimed'` row (`status = 'rejected'`), and reconciles order/agreement totals.
+6. **Concurrent `bootstrap_initial_admin()` Invocation Race**:
+   - **Actors**: Server Admin Worker A and Server Admin Worker B invoke `bootstrap_initial_admin()` concurrently using `service_role`.
+   - **Expected Locking & Outcome**: Both serialize on `pg_advisory_xact_lock(hashtext('tianah_empire_bootstrap_initial_admin'))` and `FOR UPDATE OF p`. Winner commits `role = 'admin'` and inserts the single `'admin.bootstrapped'` audit row; loser wakes after A's commit, sees `profiles.role = 'admin'` / `'admin.bootstrapped'`, and fails cleanly with `SQLSTATE '42501'`, backed by `uq_admin_audit_logs_single_bootstrap` (`23505`).
 
 ---
 
@@ -6556,7 +7204,8 @@ ROLLBACK;
 | **Partial Conversion** | Partial conversion links `converted_order_id` while staying `'partially_resolved'` for pending siblings, then becomes `'converted_to_order'` (`Test 7`). | Duplicate conversion (`uq_orders_enquiry_id`); confirming new items post-conversion (`Test 7`). | Blocked: `23505` / `P0001`. |
 | **Payment-Agreement & Schedule (V7)** | Current confirmed version + matching parent + cumulative sum <= total; valid staged schedules sum exactly to `total_agreed_minor` (`Tests 14, 21`). | Non-empty schedule on `full_upfront`; empty schedule on staged plan; sum mismatch; dup/zero milestone; missing `[T17]` schedule rows; stale version; overpayment (`Tests 14, 21`). | Rejected: `23514` / `23505` / `P0001`. |
 | **24h Returns & Decisions** | Inside 24h succeeds with deferred evidence; distinct replacement + condition notes succeeds (`Tests 8, 15`). | Outside 24h `general_exchange` / misdescribed claim; zero evidence at commit; invalid category↔decision; excess refund; missing notes (`Tests 8, 15`). | Rejected: `P0001` / `23514` (`check_violation`). |
-| **Identity, Grants & Storage Guards** | `auth.uid()` `*_my_*` & `service_role` DB-token `*_guest_*`; measurement inches validator (`Tests 1, 2, 6, 9`). | Non-admin role escalation; invalid inch keys/negatives; direct derived column edit; revoked token; `authenticated` calling `*_guest_*` (`Tests 1, 2, 3, 6, 9`). | Blocked: `42501` / `insufficient_privilege` / `check_violation`. |
+| **Identity, Grants & Storage Guards** | `auth.uid()` `*_my_*` & `service_role` DB-token `*_guest_*`; measurement inches validator; `get_public_product_availability()` `GREATEST()` clamp & anon visibility; Storage bucket `ON CONFLICT DO UPDATE`, `verify_storage_buckets_and_policies()` & private isolation (`Tests 1, 2, 6, 9, 23, 24`). | Non-admin role escalation; invalid inch keys/negatives; direct derived column edit; revoked token; `authenticated` calling `*_guest_*`; sold item exposure; incompatible Storage bucket/policy settings (`Tests 1, 2, 3, 6, 9, 23, 24`). | Blocked: `42501` / `insufficient_privilege` / `check_violation` / `P0001`. |
+| **Initial Admin Bootstrap Security (Option A)** | `service_role` 0-arg `bootstrap_initial_admin()` matches confirmed, non-deleted, non-anonymous, unbanned owner via `lower(btrim(email))`, promotes once (`WHERE id = v_target_id AND role = 'customer'`), records PII-free `'admin.bootstrapped'` audit entry (`Test 25`). | `anon`/`authenticated`/spoofed-JWT callers; unconfirmed, deleted, banned, anonymous, or `+alias` accounts; pre-existing admin; repeat invocation; duplicate `'admin.bootstrapped'` insert (`Test 25`). | Blocked: `42501` / `insufficient_privilege` / `P0002` / `P0001` / `23505`. Zero role/audit mutation on failure. |
 
 ---
 
@@ -6564,11 +7213,11 @@ ROLLBACK;
 
 No unresolved technical contradictions remain in the schema, triggers, RLS, or RPC logic. Remaining owner business/configuration decisions are strictly grouped by whether they gate creating a schema/bucket artifact versus catalog seeding or Phase 3+ app features:
 
-### 11.1 Storage Bucket Configuration Decision Required Before Creating `pattern-deliverables` (`07_storage_buckets_and_policies.sql`)
+### 11.1 Storage Bucket Configuration Decision (`07_storage_buckets_and_policies.sql`)
 
-| # | Decision Item | Impacted Migration Artifact | Safe Proposed Default If Approved |
+| # | Decision Item | Impacted Migration Artifact | Owner-Approved Resolution (Step 4B.2) |
 | :--- | :--- | :--- | :--- |
-| **B1** | **`pattern-deliverables` Maximum File Size (`<OWNER_APPROVED_PATTERN_MAX_BYTES>`)** | `07_storage_buckets_and_policies.sql` (`storage.buckets.file_size_limit`) | Approve a concrete byte limit (e.g., `52428800` / 50 MiB, or specify the owner's preferred cap) for private printable PDF/ZIP pattern packs before executing Migration `07`. |
+| **B1** | **`pattern-deliverables` Maximum File Size** | `07_storage_buckets_and_policies.sql` (`storage.buckets.file_size_limit`) | **Approved**: `52428800` bytes (50 MiB), `public = false` (private), enforced via `ON CONFLICT (id) DO UPDATE` + post-upsert verification guard. |
 
 ### 11.2 Seed-Data & Catalog Configuration Decisions (Non-Blocking for Schema Migrations `01`–`08`)
 
@@ -6600,6 +7249,9 @@ These catalog/content decisions **do not block** schema tables, constraints, tri
 | **3** | **`record_enquiry_outcome()` (`[R8B]`) lacked upfront input whitelisting, allowing invalid/derived statuses like `'partial_sale'` or `NULL` to fall into the unsuccessful `ELSE` branch.** | Added immediate upfront validation in `[R8B]` (after `is_admin()`, before `set_config` and row locks) rejecting `NULL`, non-whitelisted, and derived-only (`'partial_sale'`, `'converted_to_order'`, `'sale_reversed'`) `p_outcome_status` values with `SQLSTATE '22023'`, plus upfront `'sale_confirmed'` price validation (`22023`), guaranteeing zero partial DB mutations. | **Sections 4.3 (`[R8B]`), 9.1, 10.1 (`Test 22`), 10.3** |
 | **4** | **V7 Test 20 was single-item and ended right after `reverse_payment()`, leaving the full multi-item `verify_payment -> block -> reverse_payment -> post-refund guards -> selective item reversal -> resale` lifecycle untested.** | Rewrote `Test 20` on a 2-item converted enquiry order with pre-dispatch delivery: tests pre-refund block (`P0001`), `reverse_payment()` order/agreement/delivery cancellation + untouched inventory/items + post-refund claim/verify/delivery blocks, selective `[R9C]` reversal of `P1` only (preserving `P2` untouched, keeping order `'cancelled'`, audit logs, and clean resale of `P1`), and `[R9C]` reversal of `P2` with `p_restock => false`. Added `Test 22` covering all invalid & 6 valid `[R8B]` inputs. | **Section 10.1 (`Tests 20 & 22`), 10.3** |
 | **5** | **Section 11 classified initial category lists & category-level workflow rules alongside pre-bucket schema migration blockers and included example category names.** | Reclassified `B1` (`pattern-deliverables` max bytes) alone in Section **11.1** (required before creating the bucket in Migration `07`), moved catalog categories & optional category workflow overrides to **11.2** as non-blocking seed/catalog decisions defaulting to `'whatsapp_enquiry'` without inventing category names or policies, and kept Phase 3+ app/launch decisions in **11.3**. | **Sections 8 (Items 7, 9), 11 (11.1–11.3)** |
+| **6** | **Step 4B.2 SQL Migration Correction Pass: `pg_catalog.greatest(...)` is invalid in PostgreSQL (syntactic `GREATEST(...)` keyword, not a catalog function), and Storage `ON CONFLICT DO NOTHING` could silently preserve weaker pre-existing bucket settings.** | Replaced all 7 `pg_catalog.greatest(...)` calls with standard PostgreSQL `GREATEST(...)` across `[R3]`, `_create_whatsapp_enquiry_core()`, `[R8A]`, `[R8B]`, `[R13]`, `[R17]`, and `[R19]`; updated Section 7 / Migration `07` to resolve `B1` (`52428800` bytes / 50 MiB private), use `ON CONFLICT (id) DO UPDATE`, repeatable `DROP POLICY IF EXISTS` + `CREATE POLICY`, and an explicit post-upsert `DO $$` verification block asserting bucket settings, duplicate-name checks, and zero direct private-bucket policies; added `Test 23` (`get_public_product_availability()`) and `Test 24` (Storage conflict remediation & incompatible check) to Section 10.1 (`Tests 1–24`). | **Sections 1, 4.3 (`[R3]`, `[R6-CORE]`, `[R8A]`, `[R8B]`), 4.4 (`[R13]`, `[R17]`, `[R19]`), 7, 8, 10.1 (`Tests 23–24`), 10.3, 11.1, 12.1** |
+| **7** | **Final Admin Bootstrap Security Correction (Owner-Approved Option A): Hardened `bootstrap_initial_admin()` (`[R4]`) against normalization edge cases, banned-account promotion, silent `LIMIT 1` ambiguity, JWT claim-format drift, and PII exposure while enforcing database-level one-time guarantees.** | Preserved the owner-approved verified-email bootstrap design without externalizing or changing the designated owner email; checked both `request.jwt.claim.role` and JSON `request.jwt.claims`; replaced `LIMIT 1` with deterministic `ORDER BY u.id ASC` + ambiguity guard (`P0001`), normalized `lower(btrim(email))`, excluded banned accounts (`banned_until`), enforced `role = 'customer'` eligibility on both check and `UPDATE`, added partial unique index `uq_admin_audit_logs_single_bootstrap`, stripped personal email PII from `'admin.bootstrapped'` `admin_audit_logs.changes`, and added isolated `Test 25` + concurrent Scenario 6 (`Tests 1–25`). | **Sections 4.3 (`[R4]`), 8, 10.1 (`Test 25`), 10.2 (`Scenario 6`), 10.3, 12.1–12.2** |
+| **8** | **Test 24 Storage Migration Verification Correction (Step 4B.2): Inline `DO $$` verification in Migration `07` could not be directly invoked by `Test 24`, causing `Test 24` to duplicate a partial check instead of testing Migration `07`'s real verification logic.** | Extracted Migration `07`'s verification logic into reusable, `service_role`-secured `public.verify_storage_buckets_and_policies()` (verifying RLS on `storage.objects`, all 5 bucket settings including `52428800` bytes / private `pattern-deliverables`, `id`/`name` identity, zero private-bucket `storage.objects` policies, and exact `product-media` admin/public policy integrity); invoked it at the end of Migration `07`; and updated `Test 24` to call `verify_storage_buckets_and_policies()` directly across valid state, conflict remediation, and 6 isolated sub-block drift failures (`public`, `file_size_limit`, MIME types, `id/name`, leaked private policy, missing admin policy). | **Sections 7, 8, 10.1 (`Test 24`), 10.3, 12.1–12.2** |
 
 ### 12.2 V7.1 Regression Verification Summary *(Static Audit Only — Not Executed)*
 
@@ -6610,5 +7262,5 @@ All SQL blocks and tests in V7.1 remain **static, unexecuted specifications** pe
   - Confirmed **V7 Tests 1–19 & 21** remain untouched and consistent with `[1]`–`[25]` DDL, `[T1]`–`[T17]` triggers, and `[R3]`–`[R23B]` RPCs (including `resolve_product_sales_workflow()`, `record_enquiry_item_outcomes()`, `record_agreement_version()` + `[T17]` schedule checks, and `admin_update_product_availability()`).
   - Confirmed **Payment Verification Blocks** on non-claimable states: `[R17] verify_payment()` strictly allows `'claimed'`/`'proof_submitted'`, rejecting `'refunded'`, `'rejected'`, and stale/superseded agreement claims (`P0001` / `23514`).
   - Confirmed **Multi-Item Isolation & Clean Resale**: Reversing one item via `[R9C]`/`[R9-INTERNAL]` marks only that item's `order_items.item_status = 'reversed'` and `enquiry_items.item_outcome = 'reversed'`, clears `confirmed_sale_*` only on that product, and leaves unaffected items `'active'`/`'confirmed_sold'`/`'sold'`.
-  - Confirmed **Unchanged Security Boundaries**: Zero changes to RLS policies, `REVOKE`/`GRANT` permissions, `SECURITY DEFINER SET search_path = pg_catalog, public`, Storage bucket privacy/path enforcement, or strict lock ordering Levels 1–6.
-- **Database Execution Status**: **NOT EXECUTED**. Executing `Tests 1–22` in Section 10.1 (`BEGIN; ... ROLLBACK;`) and Section 10.2 multi-session concurrency specs remains scheduled for **Phase 2 Step 4B** once migrations `01`–`08` are approved and applied to a provisioned PostgreSQL/Supabase database.
+  - Confirmed **PostgreSQL `GREATEST(...)`, Storage Verification Extraction & Bootstrap Security (Step 4B.2)**: Zero remaining `pg_catalog.greatest` references anywhere in `V7.1` or Migrations `01`–`08`; Migration `07` applies `52428800` bytes (50 MiB, private) via `ON CONFLICT (id) DO UPDATE` and executes `public.verify_storage_buckets_and_policies()` directly; `[R4] bootstrap_initial_admin()` matches `Migration 08` verbatim with `uq_admin_audit_logs_single_bootstrap`; and `supabase/tests/v7_1_verification_suite.sql` covers `Tests 1–25` (with `Test 24` directly exercising `verify_storage_buckets_and_policies()`).
+- **Database Execution Status**: **NOT EXECUTED**. Executing `Tests 1–25` in Section 10.1 (`BEGIN; ... ROLLBACK;`) and Section 10.2 multi-session concurrency specs remains scheduled for **Phase 2 Step 4B** once migrations `01`–`08` are approved and applied to a provisioned PostgreSQL/Supabase database.
