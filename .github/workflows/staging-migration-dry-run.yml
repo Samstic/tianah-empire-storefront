@@ -1,6 +1,9 @@
 name: Staging Database Migration Dry Run
 
 on:
+  push:
+    branches:
+      - chore/phase-2-step-4d-staging-dry-run-workflow
   workflow_dispatch:
 
 permissions:
