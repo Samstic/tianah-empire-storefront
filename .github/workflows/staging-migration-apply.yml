@@ -1,0 +1,117 @@
+name: Apply Database Migrations to Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging:
+        description: 'Select APPLY to authorize staging migration execution'
+        required: true
+        type: choice
+        default: 'NO'
+        options:
+          - 'NO'
+          - 'APPLY'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-database-migration-apply
+  cancel-in-progress: false
+
+jobs:
+  apply-staging-migrations:
+    name: Apply Eight Migrations to Staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    if: >-
+      github.ref == 'refs/heads/chore/phase-2-step-4d-staging-dry-run-workflow'
+      && github.event.inputs.confirm_staging == 'APPLY'
+
+    environment: staging
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Validate execution authorization and credentials
+        shell: bash
+        env:
+          CONFIRMATION: ${{ github.event.inputs.confirm_staging }}
+          STAGING_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.STAGING_SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          [[ "$GITHUB_REF" == "refs/heads/chore/phase-2-step-4d-staging-dry-run-workflow" ]]
+          [[ "$CONFIRMATION" == "APPLY" ]]
+
+          [[ -n "$STAGING_PROJECT_REF" ]]
+          [[ -n "$STAGING_DB_PASSWORD" ]]
+          [[ -n "$SUPABASE_ACCESS_TOKEN" ]]
+
+          [[ "$STAGING_PROJECT_REF" =~ ^[a-z0-9]+$ ]]
+
+          echo "Execution authorization and staging credentials validated."
+
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v3
+        with:
+          version: 3.6.0
+
+      - name: Verify exact migration inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          expected="$(cat <<'MIGRATIONS'
+          20261212000100_01_extensions_validators_profiles.sql
+          20261212000200_02_catalog_measurements_enquiries.sql
+          20261212000300_03_orders_reservations_guest_access.sql
+          20261212000400_04_custom_requests_and_attachments.sql
+          20261212000500_05_agreements_and_schedules.sql
+          20261212000600_06_payments_deliveries_returns_logs.sql
+          20261212000700_07_storage_buckets_and_policies.sql
+          20261212000800_08_atomic_rpcs_and_bootstrap.sql
+          MIGRATIONS
+          )"
+
+          actual="$(find supabase/migrations -maxdepth 1 -type f -name '*.sql' -printf '%f\n' | sort)"
+
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Migration inventory does not match the approved eight files."
+            diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            exit 1
+          fi
+
+          echo "Exactly eight expected migration files verified."
+
+      - name: Final staging dry run
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.STAGING_SUPABASE_ACCESS_TOKEN }}
+          STAGING_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          supabase db push \
+            --dry-run \
+            --remote="$STAGING_PROJECT_REF" \
+            --password "$STAGING_DB_PASSWORD"
+
+      - name: Apply migrations to staging only
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.STAGING_SUPABASE_ACCESS_TOKEN }}
+          STAGING_PROJECT_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          STAGING_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          supabase db push \
+            --yes \
+            --remote="$STAGING_PROJECT_REF" \
+            --password "$STAGING_DB_PASSWORD"
+
+          echo "Staging migration command completed successfully."
