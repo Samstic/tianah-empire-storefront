@@ -1,0 +1,99 @@
+name: Verify Staging Database
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_staging_tests:
+        description: 'Select RUN_TESTS to authorize staging verification'
+        required: true
+        type: choice
+        default: 'NO'
+        options:
+          - 'NO'
+          - 'RUN_TESTS'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-database-verification
+  cancel-in-progress: false
+
+jobs:
+  verify-staging:
+    name: Run Database Verification Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    if: >-
+      github.ref == 'refs/heads/chore/phase-2-step-4d-staging-dry-run-workflow' &&
+      inputs.confirm_staging_tests == 'RUN_TESTS'
+
+    environment: staging
+
+    env:
+      PGHOST: ${{ secrets.STAGING_SUPABASE_DB_HOST }}
+      PGPORT: '5432'
+      PGDATABASE: postgres
+      PGUSER: postgres.${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+      PGPASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
+      PGSSLMODE: require
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate staging connection configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$PGHOST" || -z "$PGPASSWORD" ]]; then
+            echo "::error::Required staging database secrets are missing."
+            exit 1
+          fi
+
+          if [[ -z "$PGUSER" || "$PGUSER" == "postgres." ]]; then
+            echo "::error::Staging project reference is missing."
+            exit 1
+          fi
+
+          if [[ "$PGHOST" != *".pooler.supabase.com" ]]; then
+            echo "::error::Expected a Supabase session pooler host."
+            exit 1
+          fi
+
+          echo "Staging connection configuration passed validation."
+          echo "Port: $PGPORT"
+          echo "Database: $PGDATABASE"
+          echo "SSL: required"
+
+      - name: Install PostgreSQL client
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+
+      - name: Check staging database connection
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          psql --no-psqlrc \
+            --set=ON_ERROR_STOP=1 \
+            --command="SELECT current_database() AS connected_database;"
+
+      - name: Execute verification suite
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          psql --no-psqlrc \
+            --set=ON_ERROR_STOP=1 \
+            --file=supabase/tests/v7_1_verification_suite.sql
+
+      - name: Verification completed
+        if: success()
+        run: echo "Staging database verification suite completed successfully."
