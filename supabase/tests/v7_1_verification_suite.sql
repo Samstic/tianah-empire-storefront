@@ -135,7 +135,7 @@ BEGIN
 
   BEGIN
     PERFORM public.record_enquiry_outcome(v_enq2, 'sale_confirmed', 4500000, 'Duplicate buyer attempt');
-    RAISE EXCEPTION 'FAIL: Second customer confirmed on sold one-off product!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Second customer confirmed on sold one-off product!';
   EXCEPTION WHEN SQLSTATE 'P0001' OR unique_violation THEN NULL;
   END;
 
@@ -179,14 +179,14 @@ BEGIN
       'TE-ENQ-20261211-T502', 'Efe', '+2348055555555', NULL, 'whatsapp_only', NULL,
       pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_prod, 'quantity', 1))
     );
-    RAISE EXCEPTION 'FAIL: Competing WhatsApp enquiry bypassed active reservation hold!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Competing WhatsApp enquiry bypassed active reservation hold!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
   PERFORM pg_catalog.set_config('request.jwt.claim.sub', v_admin::text, true);
   BEGIN
     PERFORM public.record_enquiry_outcome(v_enq_early, 'sale_confirmed', 2500000, 'Bypass hold attempt');
-    RAISE EXCEPTION 'FAIL: Enquiry sale confirmation bypassed active reservation hold!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Enquiry sale confirmation bypassed active reservation hold!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -326,7 +326,7 @@ BEGIN
 
   BEGIN
     PERFORM public.convert_confirmed_enquiry_to_order(v_enq, 'TE-ORD-20261211-T702', 'delivery', NULL, v_tok);
-    RAISE EXCEPTION 'FAIL: Duplicate enquiry-to-order conversion succeeded!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Duplicate enquiry-to-order conversion succeeded!';
   EXCEPTION WHEN SQLSTATE 'P0001' OR unique_violation THEN NULL;
   END;
 
@@ -426,7 +426,7 @@ BEGIN
       )),
       v_tok
     );
-    RAISE EXCEPTION 'FAIL: Late (>24h) general_exchange submission succeeded!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Late (>24h) general_exchange submission succeeded!';
   EXCEPTION WHEN SQLSTATE 'P0001' OR check_violation THEN NULL;
   END;
 END $$;
@@ -477,7 +477,7 @@ BEGIN
   PERFORM pg_catalog.set_config('tianah.rpc_context', '', true);
   BEGIN
     PERFORM public.verify_payment(v_pay, 'Post-expiry verify attempt');
-    RAISE EXCEPTION 'FAIL: Verified payment on non-held reservation!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Verified payment on non-held reservation!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 END $$;
@@ -519,14 +519,14 @@ BEGIN
 
   BEGIN
     PERFORM public.admin_update_product_availability(v_prod, 'reserved', 1, 'Manual reserved without hold', false);
-    RAISE EXCEPTION 'FAIL: Manual status=reserved succeeded with zero active holds!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Manual status=reserved succeeded with zero active holds!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
   PERFORM public.record_enquiry_outcome(v_enq, 'sale_confirmed', 2100000, 'Sold on WhatsApp');
   BEGIN
     PERFORM public.admin_update_product_availability(v_prod, 'active', 1, 'Try reopen without flag', false);
-    RAISE EXCEPTION 'FAIL: Reopened confirmed sale without explicit override!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Reopened confirmed sale without explicit override!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -683,7 +683,7 @@ BEGIN
       pg_catalog.now(), 'TE-ORD-20261211-T132', pg_catalog.repeat('h', 64),
       pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_prod_default, 'quantity', 1))
     );
-    RAISE EXCEPTION 'FAIL: Null-category NULL override allowed reservation_hold!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Null-category NULL override allowed reservation_hold!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 END $$;
@@ -722,7 +722,7 @@ BEGIN
   );
   BEGIN
     PERFORM public.admin_record_payment_evidence(NULL, v_req, v_ver1, NULL, 'full', 'bank_transfer', 5000000, 'REF-1', NULL);
-    RAISE EXCEPTION 'FAIL: Payment against unconfirmed agreement succeeded!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Payment against unconfirmed agreement succeeded!';
   EXCEPTION WHEN SQLSTATE '23514' OR SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -741,7 +741,7 @@ BEGIN
 
   BEGIN
     PERFORM public.admin_record_payment_evidence(NULL, v_req, v_ver1, NULL, 'full', 'bank_transfer', 5000000, 'OLD-V1', NULL);
-    RAISE EXCEPTION 'FAIL: Payment against stale v1 succeeded while v2 is current!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Payment against stale v1 succeeded while v2 is current!';
   EXCEPTION WHEN SQLSTATE 'P0001' OR SQLSTATE '23514' THEN NULL;
   END;
 
@@ -850,7 +850,7 @@ BEGIN
   PERFORM pg_catalog.set_config('tianah.rpc_context', 'inventory_rpc', true);
   BEGIN
     UPDATE public.products SET status = 'reserved' WHERE id = v_prod;
-    RAISE EXCEPTION 'FAIL: Trigger [T5] allowed orphan products.status=reserved with zero active holds!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Trigger [T5] allowed orphan products.status=reserved with zero active holds!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
   PERFORM pg_catalog.set_config('tianah.rpc_context', '', true);
@@ -893,7 +893,7 @@ BEGIN
       'TE-ENQ-20261211-T170', 'Guest Hold', '+2348011119991', NULL, 'whatsapp_only', NULL,
       pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_p_hold, 'quantity', 1))
     );
-    RAISE EXCEPTION 'FAIL: Guest enquiry accepted a reservation_hold product!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Guest enquiry accepted a reservation_hold product!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -904,7 +904,7 @@ BEGIN
       'TE-ENQ-20261211-T171', 'Cust Hold', '+2348011119992', 'cust_t17@example.com', 'both', NULL,
       pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_p_hold, 'quantity', 1))
     );
-    RAISE EXCEPTION 'FAIL: Authenticated enquiry accepted a reservation_hold product!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Authenticated enquiry accepted a reservation_hold product!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -926,13 +926,13 @@ BEGIN
       v_enq,
       pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('enquiry_item_id', v_ei, 'item_outcome', 'confirmed_sold', 'agreed_line_total_minor', 2600000))
     );
-    RAISE EXCEPTION 'FAIL: Item outcome bypassed reservation_hold shift!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Item outcome bypassed reservation_hold shift!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
   BEGIN
     PERFORM public.record_enquiry_outcome(v_enq, 'sale_confirmed', 2600000, 'Bypass workflow test');
-    RAISE EXCEPTION 'FAIL: Enquiry outcome bypassed reservation_hold shift!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Enquiry outcome bypassed reservation_hold shift!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -1008,7 +1008,7 @@ BEGIN
   -- Stale rejected claim MUST NOT verify
   BEGIN
     PERFORM public.verify_payment(v_pay, 'Should fail after reversal');
-    RAISE EXCEPTION 'FAIL: Rejected payment on reversed converted order was verified!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Rejected payment on reversed converted order was verified!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -1099,7 +1099,7 @@ BEGIN
   -- New payment claim against superseded agreement v1 MUST be rejected
   BEGIN
     PERFORM public.submit_guest_payment_claim(v_ord1, v_ver1, 'full', 'bank_transfer', 4000000, 'TRF-STALE', NULL, v_tok1);
-    RAISE EXCEPTION 'FAIL: Claim against superseded agreement succeeded after partial reversal!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Claim against superseded agreement succeeded after partial reversal!';
   EXCEPTION WHEN SQLSTATE 'P0001' OR SQLSTATE '23514' THEN NULL;
   END;
 
@@ -1216,13 +1216,13 @@ BEGIN
   -- 1. Direct sale reversal / manual reopen MUST block while verified payment exists
   BEGIN
     PERFORM public.admin_reverse_enquiry_item_sale(v_ei1, 'Illegal reversal of verified-paid order', true);
-    RAISE EXCEPTION 'FAIL: Reversed enquiry item on verified-paid converted order!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Reversed enquiry item on verified-paid converted order!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
   BEGIN
     PERFORM public.admin_update_product_availability(v_p1, 'active', 1, 'Illegal reopen of verified-paid order', true);
-    RAISE EXCEPTION 'FAIL: Reopened product on verified-paid converted order!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Reopened product on verified-paid converted order!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -1254,13 +1254,13 @@ BEGIN
   -- Refunded order cannot be re-verified, receive new payment claims, or create new deliveries
   BEGIN
     PERFORM public.verify_payment(v_pay, 'Illegal re-verify after refund');
-    RAISE EXCEPTION 'FAIL: Re-verified a refunded payment!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Re-verified a refunded payment!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
   BEGIN
     PERFORM public.submit_guest_payment_claim(v_ord, v_ver, 'full', 'bank_transfer', 3500000, 'TRF-LATE', NULL, v_tok);
-    RAISE EXCEPTION 'FAIL: Accepted new payment claim on cancelled/refunded order!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Accepted new payment claim on cancelled/refunded order!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -1718,7 +1718,7 @@ BEGIN
 
   BEGIN
     PERFORM public.verify_storage_buckets_and_policies();
-    RAISE EXCEPTION 'FAIL: T24 Migration 07 verifier did not reject pre-remediation misconfigured buckets!';
+    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 Migration 07 verifier did not reject pre-remediation misconfigured buckets!';
   EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
   END;
 
@@ -1741,7 +1741,7 @@ BEGIN
     UPDATE storage.buckets SET public = true WHERE id = 'pattern-deliverables';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted public=true on pattern-deliverables!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted public=true on pattern-deliverables!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
@@ -1753,7 +1753,7 @@ BEGIN
     UPDATE storage.buckets SET file_size_limit = 104857600 WHERE id = 'pattern-deliverables';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted non-50MiB limit on pattern-deliverables!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted non-50MiB limit on pattern-deliverables!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
@@ -1765,7 +1765,7 @@ BEGIN
     UPDATE storage.buckets SET allowed_mime_types = ARRAY['application/pdf']::text[] WHERE id = 'pattern-deliverables';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted altered MIME types on pattern-deliverables!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted altered MIME types on pattern-deliverables!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
@@ -1777,7 +1777,7 @@ BEGIN
     UPDATE storage.buckets SET name = 'custom-references-mismatch' WHERE id = 'custom-references';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted bucket id/name mismatch!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted bucket id/name mismatch!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
@@ -1789,7 +1789,7 @@ BEGIN
     EXECUTE 'CREATE POLICY t24_private_leak_test ON storage.objects FOR SELECT TO public USING (bucket_id = ''pattern-deliverables'')';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted direct private-bucket storage.objects policy!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted direct private-bucket storage.objects policy!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
@@ -1801,7 +1801,7 @@ BEGIN
     EXECUTE 'DROP POLICY product_media_admin_insert ON storage.objects';
     BEGIN
       PERFORM public.verify_storage_buckets_and_policies();
-      RAISE EXCEPTION 'FAIL: T24 verifier accepted missing product-media admin insert policy!';
+      RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: T24 verifier accepted missing product-media admin insert policy!';
     EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
     END;
     RAISE EXCEPTION USING ERRCODE = 'P0999';
