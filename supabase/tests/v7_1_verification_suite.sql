@@ -191,10 +191,17 @@ BEGIN
   END;
 
   PERFORM pg_catalog.set_config('tianah.rpc_context', 'reservation_rpc', true);
-  UPDATE public.inventory_reservations SET created_at = pg_catalog.now() - interval '25 hours', expires_at = pg_catalog.now() - interval '1 hour'
-  WHERE order_id = v_order_hold;
-  UPDATE public.orders SET created_at = pg_catalog.now() - interval '25 hours', reservation_expires_at = pg_catalog.now() - interval '1 hour'
-  WHERE id = v_order_hold;
+
+  -- Simulate expiry through the controlled lifecycle sweep.
+  -- Never mutate immutable reservation deadlines.
+  PERFORM 1 FROM public.products WHERE id = v_prod FOR UPDATE;
+
+  PERFORM public._sweep_expired_reservations_locked(
+    ARRAY[v_order_hold],
+    ARRAY[v_prod],
+    pg_catalog.now() + interval '25 hours'
+  );
+
   PERFORM pg_catalog.set_config('tianah.rpc_context', '', true);
 
   v_enq_after_exp := public.create_guest_whatsapp_enquiry(
