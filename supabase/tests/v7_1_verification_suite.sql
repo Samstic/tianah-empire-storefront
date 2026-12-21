@@ -448,44 +448,148 @@ DECLARE
   v_ord uuid;
   v_ver uuid;
   v_pay uuid;
+  v_prod_exp uuid;
+  v_ord_exp uuid;
+  v_ver_exp uuid;
+  v_pay_exp uuid;
+  v_tok_exp text := pg_catalog.repeat('f', 64);
 BEGIN
-  INSERT INTO auth.users (id, email, email_confirmed_at) VALUES (v_admin, 'adm_t9@example.com', pg_catalog.now());
-  UPDATE public.profiles SET role = 'admin' WHERE id = v_admin;
-  INSERT INTO public.categories (id, name, slug, default_sales_workflow) VALUES (v_cat, 'Tok T9', 'tok-t9', 'reservation_hold');
-  INSERT INTO public.products (id, category_id, title, slug, description, product_type, condition_grade, size_label, listed_price_minor, is_one_of_one, stock_quantity, status)
-  VALUES (v_prod, v_cat, 'Token Dress', 'token-dress-t9', 'Dress', 'thrift', 'mint', 'S', 2000000, true, 1, 'active');
+  INSERT INTO auth.users (id, email, email_confirmed_at)
+  VALUES (v_admin, 'adm_t9@example.com', pg_catalog.now());
+
+  UPDATE public.profiles
+  SET role = 'admin'
+  WHERE id = v_admin;
+
+  INSERT INTO public.categories (id, name, slug, default_sales_workflow)
+  VALUES (v_cat, 'Tok T9', 'tok-t9', 'reservation_hold');
+
+  INSERT INTO public.products (
+    id, category_id, title, slug, description, product_type,
+    condition_grade, size_label, listed_price_minor,
+    is_one_of_one, stock_quantity, status
+  )
+  VALUES (
+    v_prod, v_cat, 'Token Dress', 'token-dress-t9',
+    'Dress', 'thrift', 'mint', 'S', 2000000, true, 1, 'active'
+  );
+
+  INSERT INTO public.products (
+    id, category_id, title, slug, description, product_type,
+    condition_grade, size_label, listed_price_minor,
+    is_one_of_one, stock_quantity, status
+  )
+  VALUES (
+    gen_random_uuid(), v_cat, 'Expired Token Dress',
+    'expired-token-dress-t9', 'Dress', 'thrift',
+    'mint', 'S', 2000000, true, 1, 'active'
+  )
+  RETURNING id INTO v_prod_exp;
 
   PERFORM pg_catalog.set_config('request.jwt.claim.sub', v_admin::text, true);
   PERFORM pg_catalog.set_config('request.jwt.claim.role', 'service_role', true);
 
+  -- First order: revoked-token rejection and successful verification/idempotency.
   v_ord := public.create_guest_order_with_reservation(
-    'Halima', '+2348088888888', NULL, 'whatsapp_only', 'pickup', NULL, NULL,
-    pg_catalog.now(), 'TE-ORD-20261211-T901', v_tok,
-    pg_catalog.jsonb_build_array(pg_catalog.jsonb_build_object('product_id', v_prod, 'quantity', 1))
+    'Halima', '+2348088888888', NULL, 'whatsapp_only',
+    'pickup', NULL, NULL, pg_catalog.now(),
+    'TE-ORD-20261211-T901', v_tok,
+    pg_catalog.jsonb_build_array(
+      pg_catalog.jsonb_build_object(
+        'product_id', v_prod,
+        'quantity', 1
+      )
+    )
   );
-  v_ver := public.record_agreement_version(v_ord, NULL, 'original', 2000000, 0, 0, 0, 'full_upfront', CURRENT_DATE, 'pickup', CURRENT_DATE + 1, 'Terms');
 
-  UPDATE public.order_access_tokens SET revoked_at = pg_catalog.now() WHERE order_id = v_ord;
+  v_ver := public.record_agreement_version(
+    v_ord, NULL, 'original', 2000000, 0, 0, 0,
+    'full_upfront', CURRENT_DATE, 'pickup', CURRENT_DATE + 1, 'Terms'
+  );
+
+  UPDATE public.order_access_tokens
+  SET revoked_at = pg_catalog.now()
+  WHERE order_id = v_ord;
+
   BEGIN
-    PERFORM public.confirm_guest_agreement_version(v_ver, 'confirmed', v_tok, NULL);
-    RAISE EXCEPTION 'FAIL: Revoked guest token was accepted!';
-  EXCEPTION WHEN SQLSTATE '42501' THEN NULL;
+    PERFORM public.confirm_guest_agreement_version(
+      v_ver, 'confirmed', v_tok, NULL
+    );
+    RAISE EXCEPTION USING ERRCODE = 'P0998',
+      MESSAGE = 'FAIL: Revoked guest token was accepted!';
+  EXCEPTION WHEN SQLSTATE '42501' THEN
+    NULL;
   END;
 
-  UPDATE public.order_access_tokens SET revoked_at = NULL WHERE order_id = v_ord;
-  PERFORM public.confirm_guest_agreement_version(v_ver, 'confirmed', v_tok, NULL);
-  v_pay := public.submit_guest_payment_claim(v_ord, v_ver, 'full', 'bank_transfer', 2000000, 'TRF-T9', NULL, v_tok);
+  UPDATE public.order_access_tokens
+  SET revoked_at = NULL
+  WHERE order_id = v_ord;
+
+  PERFORM public.confirm_guest_agreement_version(
+    v_ver, 'confirmed', v_tok, NULL
+  );
+
+  v_pay := public.submit_guest_payment_claim(
+    v_ord, v_ver, 'full', 'bank_transfer',
+    2000000, 'TRF-T9', NULL, v_tok
+  );
+
   PERFORM public.verify_payment(v_pay, 'First verify');
   PERFORM public.verify_payment(v_pay, 'Idempotent retry');
 
-  UPDATE public.inventory_reservations SET status = 'expired', expired_at = pg_catalog.now(), resolved_at = pg_catalog.now() WHERE order_id = v_ord;
-  PERFORM pg_catalog.set_config('tianah.rpc_context', 'payment_rpc', true);
-  UPDATE public.payments SET status = 'claimed', verified_by_admin_id = NULL, verified_at = NULL WHERE id = v_pay;
+  -- Second order: independently test rejection after reservation expiry.
+  v_ord_exp := public.create_guest_order_with_reservation(
+    'Halima', '+2348088888888', NULL, 'whatsapp_only',
+    'pickup', NULL, NULL, pg_catalog.now(),
+    'TE-ORD-20261211-T902', v_tok_exp,
+    pg_catalog.jsonb_build_array(
+      pg_catalog.jsonb_build_object(
+        'product_id', v_prod_exp,
+        'quantity', 1
+      )
+    )
+  );
+
+  v_ver_exp := public.record_agreement_version(
+    v_ord_exp, NULL, 'original', 2000000, 0, 0, 0,
+    'full_upfront', CURRENT_DATE, 'pickup', CURRENT_DATE + 1, 'Terms'
+  );
+
+  PERFORM public.confirm_guest_agreement_version(
+    v_ver_exp, 'confirmed', v_tok_exp, NULL
+  );
+
+  v_pay_exp := public.submit_guest_payment_claim(
+    v_ord_exp, v_ver_exp, 'full', 'bank_transfer',
+    2000000, 'TRF-T902', NULL, v_tok_exp
+  );
+
+  -- Expire the second reservation through the controlled lifecycle sweep.
+  PERFORM pg_catalog.set_config(
+    'tianah.rpc_context', 'reservation_rpc', true
+  );
+
+  PERFORM 1
+  FROM public.products
+  WHERE id = v_prod_exp
+  FOR UPDATE;
+
+  PERFORM public._sweep_expired_reservations_locked(
+    ARRAY[v_ord_exp],
+    ARRAY[v_prod_exp],
+    pg_catalog.now() + interval '25 hours'
+  );
+
   PERFORM pg_catalog.set_config('tianah.rpc_context', '', true);
+
   BEGIN
-    PERFORM public.verify_payment(v_pay, 'Post-expiry verify attempt');
-    RAISE EXCEPTION USING ERRCODE = 'P0998', MESSAGE = 'FAIL: Verified payment on non-held reservation!';
-  EXCEPTION WHEN SQLSTATE 'P0001' THEN NULL;
+    PERFORM public.verify_payment(
+      v_pay_exp, 'Post-expiry verify attempt'
+    );
+    RAISE EXCEPTION USING ERRCODE = 'P0998',
+      MESSAGE = 'FAIL: Verified payment on expired reservation!';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN
+    NULL;
   END;
 END $$;
 
